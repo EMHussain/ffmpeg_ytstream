@@ -1,0 +1,14 @@
+{
+  "airports": [
+    { "name": "Charles de Gaulle", "code": "CDG", "timezone": "Europe/Paris", "country_code": "FR" },
+    { "name": "Londres Heathrow",   "code": "LHR", "timezone": "Europe/London", "country_code": "GB" },
+    { "name": "John F. Kennedy",     "code": "JFK", "timezone": "America/New_York", "country_code": "US" },
+    { "name": "San Francisco",       "code": "SFO", "timezone": "America/Los_Angeles", "country_code": "US" },
+    { "name": "Francfort",           "code": "FRA", "timezone": "Europe/Berlin", "country_code": "DE" },
+    { "name": "Dubai",               "code": "DXB", "timezone": "Asia/Dubai", "country_code": "AE" },
+    { "name": "Tokyo Narita",        "code": "NRT", "timezone": "Asia/Tokyo", "country_code": "JP" },
+    { "name": "Sydney",              "code": "SYD", "timezone": "Australia/Sydney", "country_code": "AU" },
+    { "name": "Sarajevo",            "code": "SJJ", "timezone": "Europe/Sarajevo", "country_code": "BA" },
+    { "name": "Zagreb",              "code": "ZAG", "timezone": "Europe/Zagreb", "country_code": "HR" }
+  ]
+}

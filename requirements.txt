@@ -1,0 +1,23 @@
+# Weather Banner Streaming System Requirements
+# Install with: pip install -r requirements.txt
+
+# Core dependencies
+numpy>=1.21.0          # Numerical computing and array operations
+opencv-python>=4.5.0   # Computer vision and image processing
+aiohttp>=3.8.0         # Async HTTP client/server for weather API
+pytz>=2021.3           # Timezone handling
+
+# Optional dependencies (for enhanced features)
+Pillow>=8.3.0          # Alternative image processing (if opencv fails)
+requests>=2.25.0       # HTTP library (fallback for aiohttp)
+
+# Development dependencies (optional)
+# pytest>=6.0.0         # Testing framework
+# black>=21.0.0         # Code formatting
+# flake8>=3.9.0         # Code linting
+
+# System requirements (not pip installable):
+# - ffmpeg: Video/audio processing (install via system package manager)
+# - Python 3.8+ (for async/await support)
+# - Sufficient RAM: 2GB+ recommended
+# - CPU: Multi-core recommended for 25 FPS performance
