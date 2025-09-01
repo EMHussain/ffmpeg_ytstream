@@ -24,12 +24,17 @@ COULEUR_BANDEAU_ARRAY = np.array([255, 0, 0], dtype=np.uint8)  # For numpy opera
 ECHELLE_TEXTE   = 0.6
 EPAISSEUR_TEXTE = 2
 ECHELLE_ICONES  = 0.5
-FPS             = 25
+FPS             = int(os.getenv("BANNER_FPS", "10"))  # Lower FPS for pipe to reduce CPU/IO
 FRAME_DELAY     = 1 / FPS
 LEFT_SWITCH_SEC = 10
 FADE_IN_SEC     = 0.5
 FADE_OUT_SEC    = 0.5
 PIXELS_PER_SEC  = 50   # vitesse de défilement en pixels/sec
+# Paged display settings: show N flags for T seconds, then brief hide, then next N
+FLAGS_PER_PAGE   = int(os.getenv("FLAGS_PER_PAGE", "4"))
+PAGE_DURATION_SEC= float(os.getenv("PAGE_DURATION_SEC", "12"))
+PAGE_GAP_SEC     = float(os.getenv("PAGE_GAP_SEC", "0.5"))
+PAGED_MODE       = os.getenv("BANNER_PAGED", "1") != "0"
 
 # Performance settings - Aggressively optimized for CPU performance
 BUFFER_SIZE = 200  # Much larger buffer for smoother performance
@@ -114,13 +119,17 @@ class FrameProcessor:
         if x < 0 or y < 0 or x + w > dest.shape[1] or y + h > dest.shape[0]:
             return
             
-        # Use optimized numpy operations
-        alpha = src[:, :, 3:4].astype(np.float32) / 255.0
-        roi = dest[y:y+h, x:x+w]
-        dest[y:y+h, x:x+w] = (
-            (src[:, :, :3].astype(np.float32) * alpha + 
-             roi.astype(np.float32) * (1-alpha))
-        ).astype(np.uint8)
+        # If source has alpha channel, blend; otherwise copy directly
+        if src.shape[2] == 4:
+            alpha = src[:, :, 3:4].astype(np.float32) / 255.0
+            roi = dest[y:y+h, x:x+w]
+            dest[y:y+h, x:x+w] = (
+                (src[:, :, :3].astype(np.float32) * alpha +
+                 roi.astype(np.float32) * (1 - alpha))
+            ).astype(np.uint8)
+        else:
+            # 3-channel image: direct overwrite into ROI
+            dest[y:y+h, x:x+w] = src[:, :, :3]
 
 class BannerRenderer:
     """Handles banner rendering and optimization"""
@@ -153,6 +162,12 @@ class BannerRenderer:
         self.strip_total_width = 0
         self.strip_dirty = True
         self.last_strip_build = 0
+
+        # Paged mode assets
+        self.paged_pages = []  # list of np arrays of shape (H, zone_w, 3)
+        self.pages_dirty = True
+        self.paged_zone_w = 0
+        self.start_time = time.time()
 
     def _build_left_overlays(self):
         """Pre-render the left text overlays to avoid per-frame putText."""
@@ -237,6 +252,66 @@ class BannerRenderer:
         self.strip_total_width = total
         self.strip_dirty = False
         self.last_strip_build = time.time()
+
+    def _build_paged_pages(self, zone_w: int):
+        """Build static pages with FLAGS_PER_PAGE entries per page."""
+        pages = []
+        if not right_entries:
+            # Empty page
+            pages.append(np.full((HAUTEUR_BANDEAU, zone_w, 3), COULEUR_BANDEAU, np.uint8))
+        else:
+            # Chunk entries
+            for i in range(0, len(right_entries), max(1, FLAGS_PER_PAGE)):
+                chunk = right_entries[i:i+max(1, FLAGS_PER_PAGE)]
+                # Compute required width
+                total = 0
+                for name, tz, tmp, ic, cc in chunk:
+                    fl = flags_cache.get(cc)
+                    if fl is not None:
+                        total += fl.shape[1] + 10
+                    total += text_sizes_cache.get(name, 100) + 10
+                    ttext = self.time_cache.get(tz, "--:--")
+                    total += text_sizes_cache.get(ttext, 50) + 10
+                    wi = icons_cache.get(ic)
+                    if wi is not None:
+                        total += wi.shape[1] + 10
+                    total += text_sizes_cache.get(str(tmp), 50) + 30
+
+                total = max(total, 1)
+                # Build content strip
+                base = np.full((HAUTEUR_BANDEAU, total, 3), COULEUR_BANDEAU, np.uint8)
+                x = 0
+                y = HAUTEUR_BANDEAU // 2 + 5
+                for name, tz, tmp, ic, cc in chunk:
+                    fl = flags_cache.get(cc)
+                    if fl is not None:
+                        self.processor.blend_rgba_optimized(base, fl, x, (HAUTEUR_BANDEAU - fl.shape[0]) // 2)
+                        x += fl.shape[1] + 10
+                    cv2.putText(base, name, (x, y), cv2.FONT_HERSHEY_SIMPLEX, ECHELLE_TEXTE, (255, 255, 255), EPAISSEUR_TEXTE, lineType=cv2.LINE_8)
+                    x += text_sizes_cache.get(name, 100) + 10
+                    ttext = self.time_cache.get(tz, "--:--")
+                    cv2.putText(base, ttext, (x, y), cv2.FONT_HERSHEY_SIMPLEX, ECHELLE_TEXTE, (255, 255, 255), EPAISSEUR_TEXTE, lineType=cv2.LINE_8)
+                    x += text_sizes_cache.get(ttext, 50) + 10
+                    wi = icons_cache.get(ic)
+                    if wi is not None:
+                        self.processor.blend_rgba_optimized(base, wi, x, (HAUTEUR_BANDEAU - wi.shape[0]) // 2)
+                        x += wi.shape[1] + 10
+                    ts = str(tmp)
+                    cv2.putText(base, ts, (x, y), cv2.FONT_HERSHEY_SIMPLEX, ECHELLE_TEXTE, (255, 255, 255), EPAISSEUR_TEXTE, lineType=cv2.LINE_8)
+                    x += text_sizes_cache.get(ts, 50) + 20
+
+                # Create page of exact zone width and center content if narrower
+                page = np.full((HAUTEUR_BANDEAU, zone_w, 3), COULEUR_BANDEAU, np.uint8)
+                if total <= zone_w:
+                    x0 = (zone_w - total) // 2
+                    page[:, x0:x0+total] = base
+                else:
+                    page[:, :] = base[:, :zone_w]
+                pages.append(np.ascontiguousarray(page))
+
+        self.paged_pages = pages
+        self.pages_dirty = False
+        self.paged_zone_w = zone_w
     
     def update_time_cache(self):
         """SMART: Update time cache for all timezones once per minute"""
@@ -318,7 +393,7 @@ class BannerRenderer:
         np.copyto(left_roi, self.left_preblends[current_text][idx])
     
     def render_scrolling_content(self, frame, mid_x):
-        """Render scrolling weather info by slicing a pre-rendered strip."""
+        """Render scrolling or paged weather info."""
         zone_w = WIDTH - mid_x - 20
 
         # Update caches periodically
@@ -334,16 +409,37 @@ class BannerRenderer:
             self.strip_dirty = True
             strip_dirty_global = False
 
-        # Rebuild strip if needed (e.g., time changed)
-        if self.scroll_strip is None or self.strip_dirty:
-            self._build_scroll_strip(zone_w)
-
-        # Advance scroll and copy slice
-        # Advance using integer pixel steps to reduce float overhead
-        self.scroll_offset = (self.scroll_offset + int(PIXELS_PER_SEC * FRAME_DELAY)) % max(self.strip_total_width, 1)
-        start = int(self.scroll_offset)
         roi = frame[:, mid_x+10:WIDTH-10]
-        roi[:] = self.scroll_strip[:, start:start + zone_w]
+
+        if PAGED_MODE:
+            # Propagate data/time changes to paged pages
+            if self.strip_dirty:
+                self.pages_dirty = True
+                self.strip_dirty = False
+            # Rebuild pages if needed
+            if self.pages_dirty or self.paged_zone_w != zone_w:
+                self._build_paged_pages(zone_w)
+
+            # Determine current page and gap phase
+            elapsed = time.time() - self.start_time
+            period = PAGE_DURATION_SEC + PAGE_GAP_SEC
+            if period <= 0:
+                period = 1.0
+            phase = elapsed % period
+            if phase < PAGE_DURATION_SEC and self.paged_pages:
+                idx = int((elapsed // period) % max(1, len(self.paged_pages)))
+                np.copyto(roi, self.paged_pages[idx])
+            else:
+                # Gap: show clean background
+                roi[:] = COULEUR_BANDEAU
+        else:
+            # Rebuild strip if needed (e.g., time changed)
+            if self.scroll_strip is None or self.strip_dirty:
+                self._build_scroll_strip(zone_w)
+            # Advance scroll and copy slice (integer step)
+            self.scroll_offset = (self.scroll_offset + int(PIXELS_PER_SEC * FRAME_DELAY)) % max(self.strip_total_width, 1)
+            start = int(self.scroll_offset)
+            roi[:] = self.scroll_strip[:, start:start + zone_w]
     
     def get_total_width(self):
         """Calculate total width of scrolling content"""

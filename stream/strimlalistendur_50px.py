@@ -1,6 +1,10 @@
 import subprocess, os, sys, signal, time
 from datetime import datetime
 
+# Performance tuning via environment variables
+OUTPUT_FPS = os.getenv("OUTPUT_FPS", "25")
+BANNER_OVERLAY_FPS = os.getenv("BANNER_OVERLAY_FPS", "5")
+
 def log(msg):
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
@@ -23,14 +27,21 @@ def build_ffmpeg_cmd(video_path, mp3_path, rtmp_url, size_raw, fps_raw):
     inputs = [
         "-re", "-i", video_path,
         "-stream_loop", "-1", "-i", mp3_path,
+        # Increase queue for the raw banner input to reduce stalls
+        "-thread_queue_size", "1024",
         "-f", "rawvideo", "-pixel_format", "bgr24",
         "-video_size", size_raw, "-framerate", fps_raw, "-i", "-",
     ]
 
-    filters = "[0:v]scale=1280:720:flags=fast_bilinear[v0];[v0][2:v]overlay=0:H-h:format=auto[out]"
+    # CPU-friendly path: keep everything in yuv420p, throttle banner branch, and hard-cap 25 fps
+    filters = (
+        f"[0:v]scale=1280:720:flags=fast_bilinear,format=yuv420p[v0];"
+        f"[2:v]fps={BANNER_OVERLAY_FPS},format=yuv420p[banner];"
+        f"[v0][banner]overlay=0:H-h,fps={OUTPUT_FPS}[out]"
+    )
 
     cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "info", "-stats_period", "5",
+        "ffmpeg", "-hide_banner", "-loglevel", "info",
         *inputs,
         "-filter_complex", filters,
         "-map", "[out]", "-map", "1:a",
@@ -38,8 +49,9 @@ def build_ffmpeg_cmd(video_path, mp3_path, rtmp_url, size_raw, fps_raw):
         "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
         "-x264-params", "scenecut=0:rc-lookahead=0:ref=1:bframes=0:keyint=50:min-keyint=50",
         "-s", "1280x720", "-c:a", "aac", "-ar", "44100", "-b:a", "128k",
-        "-threads", "0", "-filter_threads", "0",
+        "-threads", "0",
         "-shortest",  # end when main video ends; loop advances to next video
+        "-r", OUTPUT_FPS,
         "-f", "flv", rtmp_url,
     ]
     return cmd
@@ -48,11 +60,17 @@ def build_preview_cmd(video_path, mp3_path, size_raw, fps_raw):
     inputs = [
         "-re", "-i", video_path,
         "-stream_loop", "-1", "-i", mp3_path,
+        "-thread_queue_size", "1024",
         "-f", "rawvideo", "-pixel_format", "bgr24",
         "-video_size", size_raw, "-framerate", fps_raw, "-i", "-",
     ]
 
-    filters = "[0:v]scale=1280:720:flags=fast_bilinear[v0];[v0][2:v]overlay=0:H-h:format=auto[out]"
+    # Match the streaming path: yuv420p + banner throttled to reduce CPU, force 25 fps
+    filters = (
+        f"[0:v]scale=1280:720:flags=fast_bilinear,format=yuv420p[v0];"
+        f"[2:v]fps={BANNER_OVERLAY_FPS},format=yuv420p[b];"
+        f"[v0][b]overlay=0:H-h,fps={OUTPUT_FPS}[out]"
+    )
 
     cmd = [
         "ffplay", "-hide_banner", "-loglevel", "info",
@@ -70,7 +88,10 @@ def build_local_file_cmd(video_paths, mp3_path, output_path, size_raw, fps_raw, 
     for vp in video_paths:
         inputs += ["-i", vp]
     inputs += ["-stream_loop", "-1", "-i", mp3_path]
-    inputs += ["-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", size_raw, "-framerate", fps_raw, "-i", "-"]
+    inputs += [
+        "-thread_queue_size", "1024",
+        "-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", size_raw, "-framerate", fps_raw, "-i", "-",
+    ]
 
     # Build filtergraph: scale each video, concat them, then overlay banner, force fps=25
     num_v = len(video_paths)
@@ -80,11 +101,15 @@ def build_local_file_cmd(video_paths, mp3_path, output_path, size_raw, fps_raw, 
     concat_inputs = "".join([f"[v{i}]" for i in range(num_v)])
     concat_part = f"{concat_inputs}concat=n={num_v}:v=1:a=0[vc]"
     raw_index = num_v + 1  # after videos and audio input
-    overlay_part = f"[vc][{raw_index}:v]overlay=0:H-h:format=auto,fps=25[out]"
+    # Keep yuv420p throughout, throttle banner to 5 fps, then hard-cap final to 25 fps
+    overlay_part = (
+        f"[vc]format=yuv420p[vc420];[{raw_index}:v]fps={BANNER_OVERLAY_FPS},format=yuv420p[b420];"
+        f"[vc420][b420]overlay=0:H-h,fps={OUTPUT_FPS}[out]"
+    )
     filters = ";".join(scale_parts + [concat_part, overlay_part])
 
     cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "info", "-stats_period", "5",
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "info",
         *inputs,
         "-filter_complex", filters,
         "-map", "[out]", "-map", f"{num_v}:a",  # audio is after videos
@@ -92,7 +117,7 @@ def build_local_file_cmd(video_paths, mp3_path, output_path, size_raw, fps_raw, 
         "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
         "-x264-params", "scenecut=0:rc-lookahead=0:ref=1:bframes=0:keyint=50:min-keyint=50",
         "-s", "1280x720", "-c:a", "aac", "-ar", "44100", "-b:a", "128k",
-        "-threads", "0", "-filter_threads", "0",
+        "-threads", "0",
         "-r", "25",
         "-t", str(duration_sec),
         "-f", "mp4", "-movflags", "+faststart", output_path,
@@ -169,7 +194,7 @@ def lancer_stream():
         except Exception:
             pass
         log(f"▶️ Recording local file: {output_path} (90 seconds)")
-        cmd = build_local_file_cmd(videos, mp3, output_path, size_raw, fps_raw, duration_sec=90)
+        cmd = build_local_file_cmd(videos, mp3, output_path, size_raw, fps_raw, duration_sec=30)
         ffmpeg_proc = subprocess.Popen(cmd, stdin=banner_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
         banner_proc.stdout.close()
 
